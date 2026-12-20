@@ -1,0 +1,1204 @@
+@echo off
+chcp 65001 > nul
+set "LOCAL_VERSION=2.0.0"
+set "UPSTREAM_REPO=Flowseal/zapret-discord-youtube"
+set "UPSTREAM_REF=2.0.0"
+set "FORK_REPO=dashnatn/zapret-fortnite"
+set "SELF_PATH=%~f0"
+set "UI_PS1=%TEMP%\zapret_fn_ui.ps1"
+
+:: Locked mandatory defaults (no settings menu)
+set "GameFilter=1024-65535"
+set "GameFilterTCP=1024-65535"
+set "GameFilterUDP=1024-65535"
+set "YoutubeWSOptions=--wf-tcp-empty=1 --ipcache-hostname=1 --lua-init=@"..\lua\wssize-compensate.lua" --lua-init=@"..\lua\wssize-retry.lua""
+set "YoutubeWSProfile=--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --in-range=-s1 --lua-desync=wssize_first_retry --lua-desync=wssize_compensate --in-range=x --lua-desync=wssize:wsize=1:scale=1 --payload=tls_client_hello --lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero --new"
+
+if "%~1"=="admin" (
+    call :check_command chcp
+    call :check_command find
+    call :check_command findstr
+    call :check_command netsh
+    call :check_command powershell
+
+    call :enforce_defaults
+    call :extract_ui
+    if not "%~2"=="noupdate" (
+        powershell -NoProfile -ExecutionPolicy Bypass -File "%UI_PS1%" -Mode update -RootDir "%~dp0" -SelfPath "%SELF_PATH%" -Version "%LOCAL_VERSION%" -Repo "%UPSTREAM_REPO%" -Ref "%UPSTREAM_REF%" -ForkRepo "%FORK_REPO%"
+        if errorlevel 99 exit /b
+    )
+) else (
+    call :check_extracted
+    call :check_command powershell
+
+    echo Requesting admin rights...
+    powershell -NoProfile -Command "Start-Process 'cmd.exe' -ArgumentList '/c \"\"%~f0\" admin\"' -Verb RunAs"
+    exit /b
+)
+
+
+:: MENU ================================
+setlocal EnableDelayedExpansion
+mode con: cols=84 lines=26 >nul 2>&1
+title zhopa - zapret fortnite v!LOCAL_VERSION!
+:menu
+
+chcp 65001 > nul
+call :enforce_defaults
+call :get_strategy_name
+
+set "INSTALLED_FLAG=0"
+set "RUNNING_FLAG=0"
+sc query "zapret" >nul 2>&1
+if not errorlevel 1 set "INSTALLED_FLAG=1"
+tasklist | findstr /I /L /C:"winws.exe" /C:"winws2.exe" >nul 2>&1
+if not errorlevel 1 (
+    set "INSTALLED_FLAG=1"
+    set "RUNNING_FLAG=1"
+)
+
+if not exist "%UI_PS1%" call :extract_ui
+
+powershell -NoProfile -ExecutionPolicy Bypass -File "%UI_PS1%" -Mode menu -Version "!LOCAL_VERSION!" -Strategy "!CurrentStrategy!" -Installed !INSTALLED_FLAG! -Running !RUNNING_FLAG!
+set "menu_choice=!errorlevel!"
+
+if "!menu_choice!"=="1" goto service_install
+if "!menu_choice!"=="2" goto service_remove
+if "!menu_choice!"=="3" goto service_status
+if "!menu_choice!"=="4" goto service_diagnostics
+if "!menu_choice!"=="0" (
+    if exist "%UI_PS1%" del /f /q "%UI_PS1%" >nul 2>&1
+    exit /b
+)
+goto menu
+
+
+:: EXTRACT EMBEDDED PS UI ==============
+:extract_ui
+powershell -NoProfile -Command "$s=[IO.File]::ReadAllText('%SELF_PATH%',[Text.Encoding]::UTF8); $m='#___PS_'+'UI_START___'; $i=$s.LastIndexOf($m); if($i -ge 0){ $c=$s.Substring($i+$m.Length); [IO.File]::WriteAllText('%UI_PS1%',$c,[Text.UTF8Encoding]::new($true)) }"
+exit /b
+
+
+:: ENFORCE DEFAULTS ====================
+:enforce_defaults
+set "LISTS_PATH=%~dp0lists\"
+if not exist "%LISTS_PATH%" mkdir "%LISTS_PATH%" >nul 2>&1
+
+:: Mandatory IPSet = ANY (empty ipset-all.txt)
+type nul > "%LISTS_PATH%ipset-all.txt"
+
+:: Ensure user list files exist
+if not exist "%LISTS_PATH%ipset-exclude-user.txt" (
+    echo 203.0.113.113/32>"%LISTS_PATH%ipset-exclude-user.txt"
+)
+if not exist "%LISTS_PATH%list-general-user.txt" (
+    echo # Never leave this file empty>"%LISTS_PATH%list-general-user.txt"
+    echo domain.example.abc>>"%LISTS_PATH%list-general-user.txt"
+)
+if not exist "%LISTS_PATH%list-exclude-user.txt" (
+    echo domain.example.abc>"%LISTS_PATH%list-exclude-user.txt"
+)
+exit /b
+
+
+:: TCP ENABLE ==========================
+:tcp_enable
+chcp 437 > nul
+netsh interface tcp show global | findstr /i "timestamps" | findstr /i "enabled" > nul || netsh interface tcp set global timestamps=enabled > nul 2>&1
+exit /b
+
+
+:: CHECK SERVICE =======================
+:service_status
+cls
+chcp 65001 > nul
+
+echo.
+echo   ZHOPA - SERVICE STATUS
+echo   ----------------------------------------
+sc query "zapret" >nul 2>&1
+if !errorlevel!==0 (
+    for /f "tokens=2*" %%A in ('reg query "HKLM\System\CurrentControlSet\Services\zapret" /v zapret-discord-youtube 2^>nul') do echo   Installed strategy: "%%B"
+)
+
+echo.
+call :test_service zapret
+call :test_service WinDivert
+
+set "BIN_PATH=%~dp0bin\"
+if not exist "%BIN_PATH%\*.sys" (
+    call :PrintRed "WinDivert64.sys file NOT found."
+)
+echo.
+
+tasklist | findstr /I /L /C:"winws2.exe" /C:"winws.exe" > nul
+if !errorlevel!==0 (
+    call :PrintGreen "Bypass (winws/winws2) is RUNNING."
+) else (
+    call :PrintRed "Bypass (winws/winws2) is NOT running."
+)
+
+echo.
+
+pause
+goto menu
+
+
+:test_service
+set "ServiceName=%~1"
+set "ServiceStatus="
+
+for /f "tokens=3 delims=: " %%A in ('sc query "%ServiceName%" ^| findstr /i "STATE"') do set "ServiceStatus=%%A"
+set "ServiceStatus=%ServiceStatus: =%"
+
+if "%ServiceStatus%"=="RUNNING" (
+    echo   "%ServiceName%" service is RUNNING.
+) else if "%ServiceStatus%"=="STOP_PENDING" (
+    call :PrintYellow "%ServiceName% is STOP_PENDING (possible conflict with another bypass)."
+) else (
+    echo   "%ServiceName%" service is NOT running.
+)
+exit /b
+
+
+:: RUN DIAGNOSTICS =====================
+:service_diagnostics
+cls
+chcp 65001 > nul
+call :enforce_defaults
+
+set "PICK_FILE=%TEMP%\zapret_fn_pick.txt"
+if exist "%PICK_FILE%" del /f /q "%PICK_FILE%" >nul 2>&1
+if not exist "%UI_PS1%" call :extract_ui
+
+powershell -NoProfile -ExecutionPolicy Bypass -File "%UI_PS1%" -Mode diag -RootDir "%~dp0" -Repo "%UPSTREAM_REPO%" -Ref "%UPSTREAM_REF%" -Version "!LOCAL_VERSION!" -OutFile "%PICK_FILE%"
+set "diag_rc=!errorlevel!"
+
+if "!diag_rc!"=="2" (
+    set "selectedFile="
+    if exist "%PICK_FILE%" (
+        for /f "usebackq delims=" %%F in ("%PICK_FILE%") do set "selectedFile=%%F"
+        del /f /q "%PICK_FILE%" >nul 2>&1
+    )
+    if defined selectedFile goto install_selected
+)
+if exist "%PICK_FILE%" del /f /q "%PICK_FILE%" >nul 2>&1
+goto menu
+
+
+:: UNINSTALL SERVICE ===================
+:service_remove
+cls
+chcp 65001 > nul
+
+set "SRVCNAME=zapret"
+sc query "!SRVCNAME!" >nul 2>&1
+if !errorlevel!==0 (
+    net stop %SRVCNAME%
+    sc delete %SRVCNAME%
+) else (
+    echo Service "%SRVCNAME%" is not installed.
+)
+
+tasklist | findstr /I /L /C:"winws.exe" /C:"winws2.exe" > nul
+if !errorlevel!==0 (
+    taskkill /IM winws.exe /IM winws2.exe /F > nul 2>&1
+)
+
+sc query "WinDivert" >nul 2>&1
+if !errorlevel!==0 (
+    net stop "WinDivert"
+    sc query "WinDivert" >nul 2>&1
+    if !errorlevel!==0 (
+        sc delete "WinDivert"
+    )
+)
+net stop "WinDivert14" >nul 2>&1
+sc delete "WinDivert14" >nul 2>&1
+
+echo.
+call :PrintGreen "Service uninstalled."
+pause
+goto menu
+
+
+:: INSTALL SERVICE =====================
+:service_install
+cls
+chcp 65001 > nul
+
+cd /d "%~dp0"
+set "BIN_PATH=%~dp0bin\"
+set "LISTS_PATH=%~dp0lists\"
+set "TEMP_BAT=%TEMP%\zapret_fn_strategy.bat"
+set "LIST_FILE=%TEMP%\zapret_fn_list.txt"
+set "PICK_FILE=%TEMP%\zapret_fn_pick.txt"
+
+call :enforce_defaults
+
+if exist "%LIST_FILE%" del /f /q "%LIST_FILE%" >nul 2>&1
+if exist "%PICK_FILE%" del /f /q "%PICK_FILE%" >nul 2>&1
+
+echo.
+echo   Loading original strategy list from %UPSTREAM_REPO% (%UPSTREAM_REF%)...
+
+powershell -NoProfile -Command "$ErrorActionPreference='Stop'; try { $items = Invoke-RestMethod -Uri 'https://api.github.com/repos/%UPSTREAM_REPO%/contents/?ref=%UPSTREAM_REF%' -Headers @{'User-Agent'='zapret-fortnite'} -TimeoutSec 10; $names = $items | Where-Object { $_.type -eq 'file' -and $_.name -like 'general*.bat' } | ForEach-Object { $_.name } } catch { $names = @('general.bat','general (ALT).bat','general (ALT2).bat','general (ALT3).bat','general (ALT4).bat','general (ALT5).bat','general (ALT6).bat','general (ALT7).bat','general (ALT8).bat','general (ALT9).bat','general (ALT10).bat','general (ALT11).bat','general (ALT12).bat','general (ALT13).bat','general (ALT14).bat','general (EXP).bat','general (FAKE TLS AUTO).bat','general (FAKE TLS AUTO ALT).bat','general (FAKE TLS AUTO ALT2).bat','general (FAKE TLS AUTO ALT3).bat','general (FAKE TLS AUTO ALT4).bat','general (SIMPLE FAKE).bat','general (SIMPLE FAKE ALT).bat','general (SIMPLE FAKE ALT2).bat') }; $names | Sort-Object { [Regex]::Replace($_, '(\d+)', { $args[0].Value.PadLeft(8, '0') }) } | Out-File -FilePath '%LIST_FILE%' -Encoding UTF8"
+
+if not exist "%LIST_FILE%" (
+    call :PrintRed "Failed to load strategy list."
+    pause
+    goto menu
+)
+
+if not exist "%UI_PS1%" call :extract_ui
+powershell -NoProfile -ExecutionPolicy Bypass -File "%UI_PS1%" -Mode pick -ListFile "%LIST_FILE%" -OutFile "%PICK_FILE%" -Version "!LOCAL_VERSION!"
+set "pick_rc=!errorlevel!"
+if exist "%LIST_FILE%" del /f /q "%LIST_FILE%" >nul 2>&1
+
+if not "!pick_rc!"=="0" (
+    if exist "%PICK_FILE%" del /f /q "%PICK_FILE%" >nul 2>&1
+    goto menu
+)
+
+set "selectedFile="
+if exist "%PICK_FILE%" (
+    for /f "usebackq delims=" %%F in ("%PICK_FILE%") do set "selectedFile=%%F"
+    del /f /q "%PICK_FILE%" >nul 2>&1
+)
+
+if not defined selectedFile goto menu
+
+:install_selected
+cls
+cd /d "%~dp0"
+set "BIN_PATH=%~dp0bin\"
+set "LISTS_PATH=%~dp0lists\"
+set "TEMP_BAT=%TEMP%\zapret_fn_strategy.bat"
+
+echo.
+echo   Downloading original "!selectedFile!" from GitHub...
+if exist "%TEMP_BAT%" del /f /q "%TEMP_BAT%" >nul 2>&1
+
+powershell -NoProfile -Command "$ErrorActionPreference='Stop'; $encoded = [uri]::EscapeDataString('!selectedFile!'); $url = 'https://raw.githubusercontent.com/%UPSTREAM_REPO%/%UPSTREAM_REF%/' + $encoded; Invoke-WebRequest -Uri $url -OutFile '%TEMP_BAT%' -UseBasicParsing -TimeoutSec 20"
+if errorlevel 1 (
+    call :PrintRed "Failed to download '!selectedFile!'. Check internet connection or GitHub access."
+    if exist "%TEMP_BAT%" del /f /q "%TEMP_BAT%" >nul 2>&1
+    pause
+    goto menu
+)
+
+if not exist "%TEMP_BAT%" (
+    call :PrintRed "Downloaded file not found."
+    pause
+    goto menu
+)
+
+:: Parse winws2 command from the downloaded original .bat
+set "args=--chdir"
+set "capture=0"
+set QUOTE="
+
+for /f "usebackq tokens=*" %%a in ("%TEMP_BAT%") do (
+    set "line=%%a"
+    if !capture!==0 if /i "!line:~0,6!"=="start " (
+        set "tail=!line:*winws2.exe"=!"
+        if not "!tail!"=="!line!" (
+            set "line=!tail!"
+            set "capture=1"
+        )
+    )
+
+    if !capture!==1 (
+        if "!line:~-1!"=="^" (
+            set "line=!line:~0,-1!"
+        ) else (
+            set "capture=2"
+        )
+        if "!line:~0,1!"==" " set "line=!line:~1!"
+        if "!line:~-1!"==" " set "line=!line:~0,-1!"
+
+        set "line=!line:%%BIN%%=.\!"
+        set "line=!line:%%LISTS%%=..\lists\!"
+        set "line=!line:%%LUA%%=..\lua\!"
+        set "line=!line:%%GameFilter%%=%GameFilter%!"
+        set "line=!line:%%GameFilterTCP%%=%GameFilterTCP%!"
+        set "line=!line:%%GameFilterUDP%%=%GameFilterUDP%!"
+        set "line=!line:%%YoutubeWSOptions%%=%YoutubeWSOptions%!"
+        set "line=!line:%%YoutubeWSProfile%%=%YoutubeWSProfile%!"
+        set "args=!args! !line!"
+    )
+)
+
+del /f /q "%TEMP_BAT%" >nul 2>&1
+
+if not !capture!==2 (
+    call :PrintRed "Could not parse winws2 command from '!selectedFile!'."
+    pause
+    goto menu
+)
+
+set "ARGS=!args:%QUOTE%=\%QUOTE%!"
+
+:: Re-enforce mandatory settings right before creating the service
+call :enforce_defaults
+call :tcp_enable
+
+set "SRVCNAME=zapret"
+net stop %SRVCNAME% >nul 2>&1
+sc delete %SRVCNAME% >nul 2>&1
+taskkill /IM winws.exe /IM winws2.exe /F >nul 2>&1
+
+echo.
+echo   Creating service "%SRVCNAME%" with "!selectedFile!"...
+sc create %SRVCNAME% binPath= "\"!BIN_PATH!winws2.exe\" !ARGS!" DisplayName= "zapret" start= auto
+if errorlevel 1 (
+    call :PrintRed "Failed to create service."
+    pause
+    goto menu
+)
+
+sc description %SRVCNAME% "Zapret Fortnite DPI bypass software"
+sc start %SRVCNAME%
+
+for %%F in ("!selectedFile!") do set "filename=%%~nF"
+reg add "HKLM\System\CurrentControlSet\Services\zapret" /v zapret-discord-youtube /t REG_SZ /d "!filename!" /f >nul
+
+echo.
+call :PrintGreen "Installed strategy: !filename!"
+echo.
+pause
+goto menu
+
+
+:: UTILITIES ===========================
+:get_strategy_name
+set "CurrentStrategy="
+for /f "tokens=2*" %%A in ('reg query "HKLM\System\CurrentControlSet\Services\zapret" /v zapret-discord-youtube 2^>nul') do set "CurrentStrategy=%%B"
+exit /b
+
+:PrintGreen
+powershell -NoProfile -Command "Write-Host \"%~1\" -ForegroundColor Green"
+exit /b
+
+:PrintRed
+powershell -NoProfile -Command "Write-Host \"%~1\" -ForegroundColor Red"
+exit /b
+
+:PrintYellow
+powershell -NoProfile -Command "Write-Host \"%~1\" -ForegroundColor Yellow"
+exit /b
+
+:check_command
+where %1 >nul 2>&1
+if %errorLevel% neq 0 (
+    echo [ERROR] %1 not found in PATH
+    pause
+    exit /b 1
+)
+exit /b 0
+
+:check_extracted
+if not exist "%~dp0bin\" (
+    echo Zapret Fortnite must be extracted from archive first. bin folder not found.
+    pause
+    exit /b
+)
+exit /b 0
+
+#___PS_UI_START___
+param(
+    [string]$Mode = "menu",
+    [string]$Version = "2.0.0",
+    [string]$Strategy = "",
+    [int]$Installed = 0,
+    [int]$Running = 0,
+    [string]$ListFile = "",
+    [string]$OutFile = "",
+    [string]$RootDir = "",
+    [string]$SelfPath = "",
+    [string]$Repo = "Flowseal/zapret-discord-youtube",
+    [string]$Ref = "2.0.0",
+    [string]$ForkRepo = "dashnatn/zapret-fortnite"
+)
+
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$Host.UI.RawUI.WindowTitle = "zhopa - zapret fortnite v$Version"
+
+function Lock-ConsoleWindow {
+    param([int]$Cols = 84, [int]$Rows = 26, [int]$BufRows = 26)
+    try {
+        $maxW = $Host.UI.RawUI.MaxWindowSize.Width
+        $maxH = $Host.UI.RawUI.MaxWindowSize.Height
+        $w = [Math]::Min($Cols, $maxW)
+        $h = [Math]::Min($Rows, $maxH)
+        $Host.UI.RawUI.BufferSize = New-Object System.Management.Automation.Host.Size([Math]::Max($w, $Host.UI.RawUI.BufferSize.Width), [Math]::Max($BufRows, $h))
+        $Host.UI.RawUI.WindowSize = New-Object System.Management.Automation.Host.Size($w, $h)
+        $Host.UI.RawUI.BufferSize = New-Object System.Management.Automation.Host.Size($w, [Math]::Max($BufRows, $h))
+    } catch {}
+
+    try {
+        Add-Type -Name WinConsoleLock -Namespace Zhopa -MemberDefinition @"
+[DllImport("kernel32.dll")]
+public static extern IntPtr GetConsoleWindow();
+[DllImport("user32.dll")]
+public static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+[DllImport("user32.dll")]
+public static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
+[DllImport("user32.dll")]
+public static extern IntPtr GetSystemMenu(IntPtr hWnd, bool bRevert);
+[DllImport("user32.dll")]
+public static extern bool DeleteMenu(IntPtr hMenu, uint uPosition, uint uFlags);
+"@ -ErrorAction SilentlyContinue | Out-Null
+
+        $hwnd = [Zhopa.WinConsoleLock]::GetConsoleWindow()
+        if ($hwnd -ne [IntPtr]::Zero) {
+            $GWL_STYLE = -16
+            $WS_MAXIMIZEBOX = 0x00010000
+            $WS_THICKFRAME  = 0x00040000
+            $style = [Zhopa.WinConsoleLock]::GetWindowLong($hwnd, $GWL_STYLE)
+            $newStyle = $style -band (-bnot $WS_MAXIMIZEBOX) -band (-bnot $WS_THICKFRAME)
+            [void][Zhopa.WinConsoleLock]::SetWindowLong($hwnd, $GWL_STYLE, $newStyle)
+
+            $hMenu = [Zhopa.WinConsoleLock]::GetSystemMenu($hwnd, $false)
+            if ($hMenu -ne [IntPtr]::Zero) {
+                [void][Zhopa.WinConsoleLock]::DeleteMenu($hMenu, 0xF000, 0x0000)
+                [void][Zhopa.WinConsoleLock]::DeleteMenu($hMenu, 0xF030, 0x0000)
+            }
+        }
+    } catch {}
+}
+
+$banner = @(
+    "███████╗██╗  ██╗ ██████╗ ██████╗  █████╗ ",
+    "╚══███╔╝██║  ██║██╔═══██╗██╔══██╗██╔══██╗",
+    "  ███╔╝ ███████║██║   ██║██████╔╝███████║",
+    " ███╔╝  ██╔══██║██║   ██║██╔═══╝ ██╔══██║",
+    "███████╗██║  ██║╚██████╔╝██║     ██║  ██║",
+    "╚══════╝╚═╝  ╚═╝ ╚═════╝ ╚═╝     ╚═╝  ╚═╝"
+)
+
+function Get-ConsoleWidth {
+    try { return [Console]::WindowWidth } catch { return 84 }
+}
+
+function Get-ConsoleHeight {
+    try { return [Console]::WindowHeight } catch { return 26 }
+}
+
+function Write-Centered {
+    param(
+        [string]$Text,
+        [int]$Row,
+        [ConsoleColor]$Fg = [ConsoleColor]::Gray,
+        [ConsoleColor]$Bg = [ConsoleColor]::Black
+    )
+    $w = Get-ConsoleWidth
+    $x = [Math]::Max(0, [int](($w - $Text.Length) / 2))
+    try {
+        [Console]::SetCursorPosition($x, $Row)
+        [Console]::ForegroundColor = $Fg
+        [Console]::BackgroundColor = $Bg
+        [Console]::Write($Text)
+        [Console]::ResetColor()
+    } catch {}
+}
+
+function Draw-Button {
+    param(
+        [string]$Label,
+        [int]$Row,
+        [int]$Width,
+        [bool]$Selected
+    )
+    $inner = if ($Selected) { "▸  $Label  ◂" } else { "   $Label   " }
+    if ($inner.Length -lt $Width) {
+        $padTotal = $Width - $inner.Length
+        $padLeft = [int]($padTotal / 2)
+        $padRight = $padTotal - $padLeft
+        $inner = (" " * $padLeft) + $inner + (" " * $padRight)
+    }
+
+    $w = Get-ConsoleWidth
+    $x = [Math]::Max(0, [int](($w - $inner.Length) / 2))
+    $fg = if ($Selected) { [ConsoleColor]::Black } else { [ConsoleColor]::White }
+    $bg = if ($Selected) { [ConsoleColor]::Cyan } else { [ConsoleColor]::DarkGray }
+
+    try {
+        [Console]::SetCursorPosition($x, $Row)
+        [Console]::ForegroundColor = $fg
+        [Console]::BackgroundColor = $bg
+        [Console]::Write($inner)
+        [Console]::ResetColor()
+    } catch {}
+}
+
+function Draw-Header {
+    param([int]$StartRow, [string]$Subtitle)
+    $bannerColors = @(
+        [ConsoleColor]::Cyan,
+        [ConsoleColor]::Cyan,
+        [ConsoleColor]::DarkCyan,
+        [ConsoleColor]::Blue,
+        [ConsoleColor]::Magenta,
+        [ConsoleColor]::DarkMagenta
+    )
+    for ($i = 0; $i -lt $banner.Count; $i++) {
+        Write-Centered -Text $banner[$i] -Row ($StartRow + $i) -Fg $bannerColors[$i]
+    }
+    Write-Centered -Text $Subtitle -Row ($StartRow + $banner.Count + 1) -Fg ([ConsoleColor]::DarkGray)
+}
+
+function Show-MainMenu {
+    Lock-ConsoleWindow -Cols 84 -Rows 26 -BufRows 26
+    $installLabel = if ($Installed -eq 1) { "Reinstall Service" } else { "Install Service" }
+    $items = @(
+        @{ Label = $installLabel;       Code = 1 },
+        @{ Label = "Uninstall Service"; Code = 2 },
+        @{ Label = "Check Service";     Code = 3 },
+        @{ Label = "Run Diagnostics";   Code = 4 },
+        @{ Label = "Exit";              Code = 0 }
+    )
+    $btnWidth = 34
+    $sel = 0
+    if (-not [string]::IsNullOrWhiteSpace($Strategy)) {
+        $stratText = "strategy: $Strategy"
+    } elseif ($Running -eq 1) {
+        $stratText = "running"
+    } else {
+        $stratText = "not running"
+    }
+
+    $totalHeight = $banner.Count + 3 + ($items.Count * 2) + 2
+    [Console]::CursorVisible = $false
+    try {
+        while ($true) {
+            [Console]::BackgroundColor = [ConsoleColor]::Black
+            [Console]::Clear()
+
+            $h = Get-ConsoleHeight
+            $top = [Math]::Max(1, [int](($h - $totalHeight) / 2))
+
+            Draw-Header -StartRow $top -Subtitle "zapret fortnite v$Version  ·  $stratText"
+
+            $btnStart = $top + $banner.Count + 3
+            for ($i = 0; $i -lt $items.Count; $i++) {
+                Draw-Button -Label $items[$i].Label -Row ($btnStart + ($i * 2)) -Width $btnWidth -Selected ($i -eq $sel)
+            }
+
+            $hintRow = $btnStart + ($items.Count * 2) + 1
+            Write-Centered -Text "↑/↓ move   ·   Enter select   ·   Esc exit" -Row $hintRow -Fg ([ConsoleColor]::DarkGray)
+
+            $key = [Console]::ReadKey($true)
+            switch ($key.Key) {
+                'UpArrow'   { $sel = ($sel - 1 + $items.Count) % $items.Count }
+                'DownArrow' { $sel = ($sel + 1) % $items.Count }
+                'W'         { $sel = ($sel - 1 + $items.Count) % $items.Count }
+                'S'         { $sel = ($sel + 1) % $items.Count }
+                'Enter'     { return $items[$sel].Code }
+                'Escape'    { return 0 }
+                'D1'        { return 1 }
+                'D2'        { return 2 }
+                'D3'        { return 3 }
+                'D4'        { return 4 }
+                'D0'        { return 0 }
+            }
+        }
+    } finally {
+        [Console]::ResetColor()
+        [Console]::CursorVisible = $true
+        [Console]::Clear()
+    }
+}
+
+function Show-StrategyPicker {
+    Lock-ConsoleWindow -Cols 84 -Rows 26 -BufRows 26
+    if (-not (Test-Path -LiteralPath $ListFile)) { return 1 }
+    $items = @(Get-Content -LiteralPath $ListFile -Encoding UTF8 | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    if ($items.Count -eq 0) { return 1 }
+
+    $btnWidth = 42
+    $sel = 0
+    $offset = 0
+
+    [Console]::CursorVisible = $false
+    try {
+        while ($true) {
+            [Console]::BackgroundColor = [ConsoleColor]::Black
+            [Console]::Clear()
+
+            $h = Get-ConsoleHeight
+            $top = 1
+            Draw-Header -StartRow $top -Subtitle "select original strategy (github v$Version)"
+
+            $listStart = $top + $banner.Count + 3
+            $visible = [Math]::Max(5, $h - $listStart - 4)
+
+            if ($sel -lt $offset) { $offset = $sel }
+            if ($sel -ge ($offset + $visible)) { $offset = $sel - $visible + 1 }
+
+            $end = [Math]::Min($items.Count, $offset + $visible)
+            for ($i = $offset; $i -lt $end; $i++) {
+                $row = $listStart + ($i - $offset)
+                $name = $items[$i].Trim()
+                Draw-Button -Label $name -Row $row -Width $btnWidth -Selected ($i -eq $sel)
+            }
+
+            $counter = "$($sel + 1) / $($items.Count)   ·   ↑/↓ move   ·   Enter download & install   ·   Esc back"
+            Write-Centered -Text $counter -Row ($listStart + $visible + 1) -Fg ([ConsoleColor]::DarkGray)
+
+            $key = [Console]::ReadKey($true)
+            switch ($key.Key) {
+                'UpArrow'   { $sel = ($sel - 1 + $items.Count) % $items.Count }
+                'DownArrow' { $sel = ($sel + 1) % $items.Count }
+                'W'         { $sel = ($sel - 1 + $items.Count) % $items.Count }
+                'S'         { $sel = ($sel + 1) % $items.Count }
+                'PageUp'    { $sel = [Math]::Max(0, $sel - $visible) }
+                'PageDown'  { $sel = [Math]::Min($items.Count - 1, $sel + $visible) }
+                'Home'      { $sel = 0 }
+                'End'       { $sel = $items.Count - 1 }
+                'Enter' {
+                    $chosen = $items[$sel].Trim()
+                    [IO.File]::WriteAllText($OutFile, $chosen, [Text.UTF8Encoding]::new($false))
+                    return 0
+                }
+                'Escape'    { return 1 }
+            }
+        }
+    } finally {
+        [Console]::ResetColor()
+        [Console]::CursorVisible = $true
+        [Console]::Clear()
+    }
+}
+
+function Get-UpstreamStrategies {
+    param([string]$RepoName, [string]$GitRef)
+    $fallback = @(
+        'general.bat','general (ALT).bat','general (ALT2).bat','general (ALT3).bat',
+        'general (ALT4).bat','general (ALT5).bat','general (ALT6).bat','general (ALT7).bat',
+        'general (ALT8).bat','general (ALT9).bat','general (ALT10).bat','general (ALT11).bat',
+        'general (ALT12).bat','general (ALT13).bat','general (ALT14).bat','general (EXP).bat',
+        'general (FAKE TLS AUTO).bat','general (FAKE TLS AUTO ALT).bat','general (FAKE TLS AUTO ALT2).bat',
+        'general (FAKE TLS AUTO ALT3).bat','general (FAKE TLS AUTO ALT4).bat',
+        'general (SIMPLE FAKE).bat','general (SIMPLE FAKE ALT).bat','general (SIMPLE FAKE ALT2).bat'
+    )
+    try {
+        $items = Invoke-RestMethod -Uri "https://api.github.com/repos/$RepoName/contents/?ref=$GitRef" -Headers @{ 'User-Agent' = 'zapret-fortnite' } -TimeoutSec 10
+        $names = @($items | Where-Object { $_.type -eq 'file' -and $_.name -like 'general*.bat' } | ForEach-Object { $_.name })
+        if ($names.Count -eq 0) { $names = $fallback }
+    } catch {
+        $names = $fallback
+    }
+    return @($names | Sort-Object { [Regex]::Replace($_, '(\d+)', { $args[0].Value.PadLeft(8, '0') }) })
+}
+
+function Parse-Winws2Args {
+    param([string]$BatPath)
+    $gf = "1024-65535"
+    $ytOpts = '--wf-tcp-empty=1 --ipcache-hostname=1 --lua-init=@"..\lua\wssize-compensate.lua" --lua-init=@"..\lua\wssize-retry.lua"'
+    $ytProf = '--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --in-range=-s1 --lua-desync=wssize_first_retry --lua-desync=wssize_compensate --in-range=x --lua-desync=wssize:wsize=1:scale=1 --payload=tls_client_hello --lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero --new'
+
+    $lines = Get-Content -LiteralPath $BatPath -Encoding UTF8
+    $parts = New-Object System.Collections.Generic.List[string]
+    $capture = 0
+
+    foreach ($raw in $lines) {
+        $line = $raw.Trim()
+        if ([string]::IsNullOrWhiteSpace($line)) { continue }
+        if ($capture -eq 0 -and $line -match '(?i)^start\s+.*winws2\.exe"(.*)$') {
+            $line = $Matches[1].Trim()
+            $capture = 1
+        }
+        if ($capture -eq 1) {
+            if ($line.EndsWith('^')) {
+                $line = $line.Substring(0, $line.Length - 1).Trim()
+            } else {
+                $capture = 2
+            }
+            $line = $line.Replace('%BIN%', '.\')
+            $line = $line.Replace('%LISTS%', '..\lists\')
+            $line = $line.Replace('%LUA%', '..\lua\')
+            $line = $line.Replace('%GameFilter%', $gf)
+            $line = $line.Replace('%GameFilterTCP%', $gf)
+            $line = $line.Replace('%GameFilterUDP%', $gf)
+            $line = $line.Replace('%YoutubeWSOptions%', $ytOpts)
+            $line = $line.Replace('%YoutubeWSProfile%', $ytProf)
+            if (-not [string]::IsNullOrWhiteSpace($line)) {
+                $parts.Add($line)
+            }
+            if ($capture -eq 2) { break }
+        }
+    }
+    if ($capture -ne 2) { return $null }
+    return ($parts -join ' ')
+}
+
+function Test-Endpoint {
+    param(
+        [string]$Name,
+        [string]$Target,
+        [int]$TimeoutSec = 4
+    )
+    if ($Target -like 'PING:*') {
+        $hostAddr = $Target -replace '^PING:\s*', ''
+        try {
+            $ping = New-Object System.Net.NetworkInformation.Ping
+            $reply = $ping.Send($hostAddr, $TimeoutSec * 1000)
+            if ($reply.Status -eq 'Success') {
+                return @{ Name = $Name; Ok = $true; Ms = [int]$reply.RoundtripTime; Detail = "$($reply.RoundtripTime)ms" }
+            }
+            return @{ Name = $Name; Ok = $false; Ms = 0; Detail = $reply.Status.ToString() }
+        } catch {
+            return @{ Name = $Name; Ok = $false; Ms = 0; Detail = "ERR" }
+        }
+    } else {
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        $curl = "$env:SystemRoot\System32\curl.exe"
+        if (Test-Path $curl) {
+            $out = & $curl -s -o NUL -w "%{http_code}" --max-time $TimeoutSec -L -k $Target 2>$null
+            $sw.Stop()
+            $code = 0
+            [void][int]::TryParse(($out | Out-String).Trim(), [ref]$code)
+            $ok = ($code -ge 200 -and $code -lt 500)
+            return @{ Name = $Name; Ok = $ok; Ms = [int]$sw.ElapsedMilliseconds; Detail = if ($ok) { "HTTP $code ($($sw.ElapsedMilliseconds)ms)" } else { "FAIL ($code)" } }
+        } else {
+            try {
+                $req = [System.Net.HttpWebRequest]::Create($Target)
+                $req.Timeout = $TimeoutSec * 1000
+                $req.Method = "HEAD"
+                $resp = $req.GetResponse()
+                $code = [int]$resp.StatusCode
+                $resp.Close()
+                $sw.Stop()
+                return @{ Name = $Name; Ok = $true; Ms = [int]$sw.ElapsedMilliseconds; Detail = "HTTP $code ($($sw.ElapsedMilliseconds)ms)" }
+            } catch [System.Net.WebException] {
+                $sw.Stop()
+                if ($_.Exception.Response) {
+                    $code = [int]$_.Exception.Response.StatusCode
+                    $ok = ($code -ge 200 -and $code -lt 500)
+                    return @{ Name = $Name; Ok = $ok; Ms = [int]$sw.ElapsedMilliseconds; Detail = "HTTP $code ($($sw.ElapsedMilliseconds)ms)" }
+                }
+                return @{ Name = $Name; Ok = $false; Ms = 0; Detail = "FAIL" }
+            } catch {
+                $sw.Stop()
+                return @{ Name = $Name; Ok = $false; Ms = 0; Detail = "ERR" }
+            }
+        }
+    }
+}
+
+function Run-Diagnostics {
+    Lock-ConsoleWindow -Cols 84 -Rows 26 -BufRows 1200
+    [Console]::BackgroundColor = [ConsoleColor]::Black
+    [Console]::Clear()
+    [Console]::CursorVisible = $true
+
+    if ([string]::IsNullOrWhiteSpace($RootDir)) { $RootDir = (Get-Location).Path }
+    $RootDir = $RootDir.TrimEnd('\')
+    $binDir = Join-Path $RootDir "bin"
+    $listsDir = Join-Path $RootDir "lists"
+
+    Write-Host ""
+    Write-Host "  ZHOPA - FULL DIAGNOSTICS" -ForegroundColor Cyan
+    Write-Host "  ================================================================" -ForegroundColor DarkGray
+    Write-Host ""
+
+    function Diag-Ok($msg)   { Write-Host "  [OK] " -ForegroundColor Green -NoNewline; Write-Host $msg }
+    function Diag-Warn($msg) { Write-Host "  [?]  " -ForegroundColor Yellow -NoNewline; Write-Host $msg }
+    function Diag-Bad($msg)  { Write-Host "  [X]  " -ForegroundColor Red -NoNewline; Write-Host $msg }
+
+    # 1. Install path
+    Diag-Ok "Installed in: $RootDir"
+
+    # 2. Base Filtering Engine
+    $bfe = Get-Service -Name "BFE" -ErrorAction SilentlyContinue
+    if ($bfe -and $bfe.Status -eq 'Running') { Diag-Ok "Base Filtering Engine is running" }
+    else { Diag-Bad "Base Filtering Engine is NOT running (required for zapret)" }
+
+    # 3. Proxy check
+    try {
+        $inet = Get-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings" -ErrorAction Stop
+        if ($inet.ProxyEnable -eq 1) { Diag-Warn "System proxy is enabled: $($inet.ProxyServer)" }
+        else { Diag-Ok "Proxy check passed" }
+    } catch { Diag-Ok "Proxy check passed" }
+
+    # 4. TCP timestamps
+    $tsOut = netsh interface tcp show global 2>$null | Out-String
+    if ($tsOut -match '(?i)timestamps.*enabled') {
+        Diag-Ok "TCP timestamps enabled"
+    } else {
+        Diag-Warn "TCP timestamps disabled. Enabling..."
+        netsh interface tcp set global timestamps=enabled *> $null
+        if ($LASTEXITCODE -eq 0) { Diag-Ok "TCP timestamps enabled successfully" }
+        else { Diag-Bad "Failed to enable TCP timestamps" }
+    }
+
+    # 5. Adguard
+    if (Get-Process -Name "AdguardSvc" -ErrorAction SilentlyContinue) {
+        Diag-Bad "AdguardSvc.exe found (may conflict with bypass)"
+    } else { Diag-Ok "Adguard check passed" }
+
+    # 6. Killer services
+    $svcs = Get-Service -ErrorAction SilentlyContinue
+    if ($svcs | Where-Object { $_.Name -match 'Killer' -or $_.DisplayName -match 'Killer' }) {
+        Diag-Bad "Killer services found (conflicts with zapret)"
+    } else { Diag-Ok "Killer check passed" }
+
+    # 7. Intel Connectivity Network Service
+    if ($svcs | Where-Object { $_.DisplayName -match 'Intel.*Connectivity.*Network' }) {
+        Diag-Bad "Intel Connectivity Network Service found (conflicts with zapret)"
+    } else { Diag-Ok "Intel Connectivity check passed" }
+
+    # 8. Check Point
+    if ($svcs | Where-Object { $_.Name -match 'TracSrvWrapper|EPWD' }) {
+        Diag-Bad "Check Point services found (conflicts with zapret)"
+    } else { Diag-Ok "Check Point check passed" }
+
+    # 9. SmartByte
+    if ($svcs | Where-Object { $_.Name -match 'SmartByte' -or $_.DisplayName -match 'SmartByte' }) {
+        Diag-Bad "SmartByte services found (conflicts with zapret)"
+    } else { Diag-Ok "SmartByte check passed" }
+
+    # 10. Cyrillic path
+    if ($RootDir -match '[\u0400-\u04FF]') {
+        Diag-Warn "Path contains Cyrillic characters (move to e.g. C:\zapret if issues occur)"
+    } else { Diag-Ok "Cyrillic path check passed" }
+
+    # 11. OneDrive
+    if ($env:OneDrive -and $RootDir.StartsWith($env:OneDrive, [System.StringComparison]::OrdinalIgnoreCase)) {
+        Diag-Bad "Installed inside OneDrive folder (move outside OneDrive)"
+    } else { Diag-Ok "OneDrive check passed" }
+
+    # 12. WinDivert64.sys
+    if (Test-Path (Join-Path $binDir "*.sys")) {
+        Diag-Ok "WinDivert64.sys found"
+    } else { Diag-Bad "WinDivert64.sys NOT found in bin\" }
+
+    # 13. VPN services
+    $vpns = @($svcs | Where-Object { $_.Name -match 'VPN|HappService' -or $_.DisplayName -match 'VPN' } | Select-Object -ExpandProperty Name)
+    if ($vpns.Count -gt 0) {
+        Diag-Warn "VPN services found: $($vpns -join ', ') (disable VPNs if bypass fails)"
+    } else { Diag-Ok "VPN check passed" }
+
+    # 14. Secure DNS (DoH)
+    $dohCount = 0
+    try {
+        $dohCount = (Get-ChildItem -Recurse -Path "HKLM:\System\CurrentControlSet\Services\Dnscache\InterfaceSpecificParameters" -ErrorAction SilentlyContinue |
+            Get-ItemProperty -ErrorAction SilentlyContinue |
+            Where-Object { $_.DohFlags -gt 0 } | Measure-Object).Count
+    } catch {}
+    if ($dohCount -gt 0) { Diag-Ok "Secure DNS (DoH) configured" }
+    else { Diag-Warn "Secure DNS (DoH) not detected in Windows settings" }
+
+    # 15. hosts file check
+    $hostsFile = "$env:SystemRoot\System32\drivers\etc\hosts"
+    if (Test-Path $hostsFile) {
+        $hc = Get-Content $hostsFile -Raw -ErrorAction SilentlyContinue
+        if ($hc -match '(?i)(epicgames\.com|fortnite\.com|youtube\.com|youtu\.be)') {
+            Diag-Warn "hosts file contains Epic/Fortnite/YouTube entries (may interfere)"
+        } else { Diag-Ok "hosts file check passed" }
+    }
+
+    # 16. Conflicting bypass services
+    $conflicts = @('GoodbyeDPI','discordfix_zapret','winws1','winws2') | Where-Object { Get-Service -Name $_ -ErrorAction SilentlyContinue }
+    if ($conflicts.Count -gt 0) {
+        Diag-Bad "Conflicting bypass services found: $($conflicts -join ', ')"
+        $ans = Read-Host "  Remove conflicting services? (Y/N, default: N)"
+        if ($ans -match '^[Yy]') {
+            foreach ($cs in $conflicts) {
+                sc.exe stop $cs *> $null
+                sc.exe delete $cs *> $null
+                Diag-Ok "Removed $cs"
+            }
+            sc.exe stop WinDivert *> $null
+            sc.exe delete WinDivert *> $null
+            sc.exe stop WinDivert14 *> $null
+            sc.exe delete WinDivert14 *> $null
+        }
+    } else {
+        Diag-Ok "No conflicting bypass services found"
+    }
+
+    # 17. WinDivert orphan check
+    $winwsProc = Get-Process -Name "winws","winws2" -ErrorAction SilentlyContinue
+    $wdSvc = Get-Service -Name "WinDivert" -ErrorAction SilentlyContinue
+    if (-not $winwsProc -and $wdSvc -and ($wdSvc.Status -eq 'Running' -or $wdSvc.Status -eq 'StopPending')) {
+        Diag-Warn "WinDivert active without winws/winws2. Cleaning up..."
+        sc.exe stop WinDivert *> $null
+        sc.exe delete WinDivert *> $null
+    }
+
+    Write-Host ""
+    Write-Host "  ================================================================" -ForegroundColor DarkGray
+    Write-Host "  FORTNITE / EPIC GAMES STRATEGY BENCHMARK" -ForegroundColor Cyan
+    Write-Host "  ================================================================" -ForegroundColor DarkGray
+    Write-Host ""
+    $runBench = Read-Host "  Test all original strategies on Fortnite/Epic links? (Y/N, default: Y)"
+    if ($runBench -match '^[Nn]') {
+        Write-Host ""
+        [void](Read-Host "  Press Enter to return to menu")
+        return 0
+    }
+
+    $targets = @(
+        @{ Name = "EpicMain";       Target = "https://www.epicgames.com" },
+        @{ Name = "EpicStore";      Target = "https://store.epicgames.com" },
+        @{ Name = "EpicLauncher";   Target = "https://launcher-public-service-prod06.ol.epicgames.com" },
+        @{ Name = "FortniteSvc";    Target = "https://fortnite-public-service-prod11.ol.epicgames.com" },
+        @{ Name = "FortniteWeb";    Target = "https://www.fortnite.com" },
+        @{ Name = "EasyAntiCheat";  Target = "https://easyanticheat.net" },
+        @{ Name = "DiscordMain";    Target = "https://discord.com" },
+        @{ Name = "PingEUWest";     Target = "PING:qosping-aws-eu-west-1.ol.epicgames.com" },
+        @{ Name = "PingEUCentral";  Target = "PING:qosping-aws-eu-central-1.ol.epicgames.com" }
+    )
+
+    Write-Host ""
+    Write-Host "  Fetching strategy list from $Repo ($Ref)..." -ForegroundColor Gray
+    $strategies = Get-UpstreamStrategies -RepoName $Repo -GitRef $Ref
+    Write-Host "  Found $($strategies.Count) original strategies." -ForegroundColor Gray
+    Write-Host ""
+
+    # Stop existing zapret/winws temporarily during benchmark
+    $hadZapret = $false
+    $zSvc = Get-Service -Name "zapret" -ErrorAction SilentlyContinue
+    if ($zSvc -and $zSvc.Status -eq 'Running') {
+        $hadZapret = $true
+        sc.exe stop zapret *> $null
+        Start-Sleep -Milliseconds 500
+    }
+    Get-Process -Name "winws","winws2" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 400
+
+    # Ensure ipset-all.txt is empty (mandatory ANY mode)
+    [IO.File]::WriteAllText((Join-Path $listsDir "ipset-all.txt"), "", [Text.Encoding]::ASCII)
+
+    $tmpDir = Join-Path $env:TEMP "zapret_fn_diag"
+    if (Test-Path $tmpDir) { Remove-Item $tmpDir -Recurse -Force -ErrorAction SilentlyContinue }
+    New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+
+    $winwsExe = Join-Path $binDir "winws2.exe"
+    $results = @()
+
+    try {
+        for ($idx = 0; $idx -lt $strategies.Count; $idx++) {
+            $name = $strategies[$idx]
+            Write-Host ("  [{0,2}/{1}] {2} " -f ($idx + 1), $strategies.Count, $name) -ForegroundColor Cyan -NoNewline
+
+            $tmpBat = Join-Path $tmpDir $name
+            try {
+                $enc = [uri]::EscapeDataString($name)
+                $url = "https://raw.githubusercontent.com/$Repo/$Ref/$enc"
+                Invoke-WebRequest -Uri $url -OutFile $tmpBat -UseBasicParsing -TimeoutSec 15 | Out-Null
+            } catch {
+                Write-Host "-> download failed" -ForegroundColor Red
+                continue
+            }
+
+            $argLine = Parse-Winws2Args -BatPath $tmpBat
+            if (-not $argLine) {
+                Write-Host "-> parse failed" -ForegroundColor Red
+                continue
+            }
+
+            $proc = $null
+            try {
+                $proc = Start-Process -FilePath $winwsExe -ArgumentList $argLine -WorkingDirectory $binDir -WindowStyle Minimized -PassThru
+                Start-Sleep -Milliseconds 1200
+
+                $okCount = 0
+                $sumMs = 0
+                $msCount = 0
+                $failNames = @()
+                foreach ($t in $targets) {
+                    $r = Test-Endpoint -Name $t.Name -Target $t.Target -TimeoutSec 4
+                    if ($r.Ok) {
+                        $okCount++
+                        if ($r.Ms -gt 0) { $sumMs += $r.Ms; $msCount++ }
+                    } else {
+                        $failNames += $t.Name
+                    }
+                }
+                $avgMs = if ($msCount -gt 0) { [int]($sumMs / $msCount) } else { 9999 }
+                $color = if ($okCount -eq $targets.Count) { 'Green' } elseif ($okCount -ge ($targets.Count - 2)) { 'Yellow' } else { 'Red' }
+                Write-Host ("-> {0}/{1} OK  (avg {2}ms)" -f $okCount, $targets.Count, $avgMs) -ForegroundColor $color
+                if ($failNames.Count -gt 0 -and $failNames.Count -le 4) {
+                    Write-Host ("         fail: {0}" -f ($failNames -join ', ')) -ForegroundColor DarkGray
+                }
+                $results += [PSCustomObject]@{
+                    Name = $name
+                    Ok = $okCount
+                    Total = $targets.Count
+                    AvgMs = $avgMs
+                }
+            } finally {
+                if ($proc -and -not $proc.HasExited) {
+                    try { $proc.Kill() } catch {}
+                }
+                Get-Process -Name "winws2" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+                Start-Sleep -Milliseconds 300
+            }
+        }
+    } finally {
+        if (Test-Path $tmpDir) { Remove-Item $tmpDir -Recurse -Force -ErrorAction SilentlyContinue }
+        if ($hadZapret) {
+            sc.exe start zapret *> $null
+        }
+    }
+
+    Write-Host ""
+    Write-Host "  ================================================================" -ForegroundColor DarkGray
+    Write-Host "  SUMMARY (sorted by best score)" -ForegroundColor Cyan
+    Write-Host "  ================================================================" -ForegroundColor DarkGray
+
+    $ranked = @($results | Sort-Object -Property @{ Expression = 'Ok'; Descending = $true }, @{ Expression = 'AvgMs'; Ascending = $true })
+    if ($ranked.Count -eq 0) {
+        Write-Host "  No results collected." -ForegroundColor Red
+        Write-Host ""
+        [void](Read-Host "  Press Enter to return to menu")
+        return 0
+    }
+
+    $topN = [Math]::Min(10, $ranked.Count)
+    for ($i = 0; $i -lt $topN; $i++) {
+        $r = $ranked[$i]
+        $col = if ($i -eq 0) { 'Green' } elseif ($r.Ok -eq $r.Total) { 'Cyan' } else { 'Gray' }
+        Write-Host ("  #{0,-2} {1,-34} {2}/{3} OK   avg {4}ms" -f ($i + 1), $r.Name, $r.Ok, $r.Total, $r.AvgMs) -ForegroundColor $col
+    }
+
+    $best = $ranked[0]
+    Write-Host ""
+    Write-Host "  Best strategy: $($best.Name) ($($best.Ok)/$($best.Total) OK, avg $($best.AvgMs)ms)" -ForegroundColor Green
+    Write-Host ""
+    $inst = Read-Host "  Install '$($best.Name)' now? (Y/N, default: N)"
+    if ($inst -match '^[Yy]') {
+        [IO.File]::WriteAllText($OutFile, $best.Name, [Text.UTF8Encoding]::new($false))
+        return 2
+    }
+    return 0
+}
+
+function Run-AutoUpdate {
+    [Console]::BackgroundColor = [ConsoleColor]::Black
+    [Console]::Clear()
+    Write-Host ""
+    Write-Host "  ZHOPA - CHECKING FOR UPDATES..." -ForegroundColor Cyan
+    Write-Host ""
+
+    $svcRunning = $false
+    $zSvc = Get-Service -Name "zapret" -ErrorAction SilentlyContinue
+    if ($zSvc -and $zSvc.Status -eq 'Running') { $svcRunning = $true }
+    if (Get-Process -Name "winws","winws2" -ErrorAction SilentlyContinue) { $svcRunning = $true }
+
+    # 1. Check original zapret version
+    $upstreamNotice = $null
+    try {
+        $vUrl = "https://raw.githubusercontent.com/$Repo/main/.service/version.txt"
+        $resp = Invoke-WebRequest -Uri $vUrl -Headers @{ 'Cache-Control' = 'no-cache'; 'User-Agent' = 'zapret-fortnite' } -UseBasicParsing -TimeoutSec 6
+        $upstreamVer = $resp.Content.Trim()
+        if ($upstreamVer -and $upstreamVer -ne $Ref) {
+            if ($svcRunning) {
+                $upstreamNotice = "Original zapret updated: $Ref -> $upstreamVer (service is running)"
+            } else {
+                $upstreamNotice = "Original zapret updated: $Ref -> $upstreamVer"
+            }
+            Write-Host "  [!] $upstreamNotice" -ForegroundColor Yellow
+        } else {
+            Write-Host "  [OK] Original zapret is up to date ($Ref)" -ForegroundColor Green
+        }
+    } catch {
+        Write-Host "  [?] Could not check original zapret version" -ForegroundColor DarkGray
+    }
+
+    # 2. Check fork self-update (release tag or bat file hash on main)
+    $needsSelfUpdate = $false
+    $newBatPath = Join-Path $env:TEMP "zapret_fn_new.bat"
+    $newListPath = Join-Path $env:TEMP "zapret_fn_list_new.txt"
+    $helperPath = Join-Path $env:TEMP "zapret_fn_selfupdate.cmd"
+    $uiCache = Join-Path $env:TEMP "zapret_fn_ui.ps1"
+
+    try {
+        $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/$ForkRepo/releases/latest" -Headers @{ 'User-Agent' = 'zapret-fortnite' } -TimeoutSec 6
+        $latestTag = ($rel.tag_name -replace '^v', '').Trim()
+        if ($latestTag -and $latestTag -ne $Version) {
+            Write-Host "  [!] New release available: v$Version -> v$latestTag" -ForegroundColor Yellow
+            $needsSelfUpdate = $true
+        }
+    } catch {}
+
+    try {
+        $rawBatUrl = "https://raw.githubusercontent.com/$ForkRepo/main/zapret-fortnite.bat"
+        Invoke-WebRequest -Uri $rawBatUrl -Headers @{ 'Cache-Control' = 'no-cache'; 'User-Agent' = 'zapret-fortnite' } -OutFile $newBatPath -UseBasicParsing -TimeoutSec 10 | Out-Null
+        if ($SelfPath -and (Test-Path -LiteralPath $SelfPath) -and (Test-Path -LiteralPath $newBatPath)) {
+            $localHash = (Get-FileHash -LiteralPath $SelfPath -Algorithm SHA256).Hash
+            $remoteHash = (Get-FileHash -LiteralPath $newBatPath -Algorithm SHA256).Hash
+            if ($localHash -ne $remoteHash) {
+                $needsSelfUpdate = $true
+            }
+        }
+    } catch {
+        if (Test-Path -LiteralPath $newBatPath) { Remove-Item -LiteralPath $newBatPath -Force -ErrorAction SilentlyContinue }
+    }
+
+    # Sync global domain list silently if updated
+    try {
+        if ($RootDir) {
+            $localList = Join-Path $RootDir "lists\list-general.txt"
+            $rawListUrl = "https://raw.githubusercontent.com/$ForkRepo/main/lists/list-general.txt"
+            Invoke-WebRequest -Uri $rawListUrl -Headers @{ 'Cache-Control' = 'no-cache'; 'User-Agent' = 'zapret-fortnite' } -OutFile $newListPath -UseBasicParsing -TimeoutSec 8 | Out-Null
+            if ((Test-Path -LiteralPath $newListPath) -and (Test-Path -LiteralPath $localList)) {
+                $lh = (Get-FileHash -LiteralPath $localList -Algorithm SHA256).Hash
+                $rh = (Get-FileHash -LiteralPath $newListPath -Algorithm SHA256).Hash
+                if ($lh -ne $rh) {
+                    Copy-Item -LiteralPath $newListPath -Destination $localList -Force
+                    Write-Host "  [OK] Updated domain list" -ForegroundColor Green
+                }
+            }
+            if (Test-Path -LiteralPath $newListPath) { Remove-Item -LiteralPath $newListPath -Force -ErrorAction SilentlyContinue }
+        }
+    } catch {}
+
+    if ($needsSelfUpdate -and (Test-Path -LiteralPath $newBatPath) -and $SelfPath) {
+        Write-Host "  [*] Updating zapret-fortnite.bat from GitHub..." -ForegroundColor Cyan
+        if ($upstreamNotice) {
+            Write-Host "  [!] $upstreamNotice" -ForegroundColor Yellow
+        }
+        $cmdContent = @(
+            "@echo off",
+            "timeout /t 1 /nobreak >nul",
+            "copy /y `"$newBatPath`" `"$SelfPath`" >nul",
+            "del /f /q `"$newBatPath`" >nul 2>&1",
+            "del /f /q `"$uiCache`" >nul 2>&1",
+            "start `"`" cmd.exe /c `"`"$SelfPath`" admin noupdate`"",
+            "del /f /q `"%~f0`" >nul 2>&1"
+        ) -join "`r`n"
+        [IO.File]::WriteAllText($helperPath, $cmdContent, [Text.Encoding]::ASCII)
+        Start-Process -FilePath "cmd.exe" -ArgumentList "/c `"$helperPath`"" -WindowStyle Hidden
+        exit 99
+    } else {
+        if (Test-Path -LiteralPath $newBatPath) { Remove-Item -LiteralPath $newBatPath -Force -ErrorAction SilentlyContinue }
+        Write-Host "  [OK] Self-update check passed (v$Version)" -ForegroundColor Green
+    }
+
+    if ($upstreamNotice) {
+        Write-Host ""
+        Start-Sleep -Seconds 2
+    } else {
+        Start-Sleep -Milliseconds 700
+    }
+    return 0
+}
+
+if ($Mode -eq "menu") {
+    $code = Show-MainMenu
+    exit $code
+} elseif ($Mode -eq "pick") {
+    $code = Show-StrategyPicker
+    exit $code
+} elseif ($Mode -eq "diag") {
+    $code = Run-Diagnostics
+    exit $code
+} elseif ($Mode -eq "update") {
+    $code = Run-AutoUpdate
+    exit $code
+}
+exit 0
